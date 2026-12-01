@@ -35,12 +35,14 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from .compose import CompositionManager
-from .document import Engine, OpKind
+from .document import Engine
 from .errors import EngineError, NotFoundError, ValidationError
+from .persistence import atomic_write, read_state
+from .sharing import SharedService
 
 MAX_BODY = 4 * 1024 * 1024
 
@@ -48,9 +50,24 @@ MAX_BODY = 4 * 1024 * 1024
 class Api:
     """Protocol-agnostic request handling, so it can be unit-tested directly."""
 
-    def __init__(self, engine: Optional[Engine] = None, text: str = ""):
+    def __init__(self, engine: Optional[Engine] = None, text: str = "",
+                 state_file: Optional[str] = None,
+                 shared: Optional[SharedService] = None):
         self.engine = engine if engine is not None else Engine(text)
         self.compositions = CompositionManager(self.engine)
+        self.state_file = state_file
+        if shared is not None:
+            self.shared = shared
+        else:
+            def persist(state: dict) -> None:
+                if state_file:
+                    atomic_write(state_file, state)
+
+            self.shared = SharedService(persist=persist if state_file else None)
+            if state_file:
+                saved = read_state(state_file)
+                if saved:
+                    self.shared.install_state(saved)
         self.lock = threading.RLock()
         self._seen = 0
 
@@ -66,6 +83,7 @@ class Api:
 
     def _dispatch(self, method: str, path: str, query: str, body: bytes):
         params = parse_qs(query)
+        self._current_query = query
         payload = self._parse_body(body)
         parts = [p for p in path.split("/") if p]
 
@@ -108,6 +126,9 @@ class Api:
         if len(parts) == 3 and parts[0] == "compositions":
             client, action = parts[1], parts[2]
             return self._composition(method, client, action, payload)
+
+        if parts and parts[0] in ("segments", "scores"):
+            return self._shared_route(method, parts, payload)
 
         raise NotFoundError(f"no route for {method} {path}", path=path)
 
@@ -209,6 +230,194 @@ class Api:
             actions=["begin", "update", "relocate", "commit", "cancel", "reopen", "check"],
         )
 
+    # -- shared segments / named scores --------------------------------
+    def _shared_route(self, method, parts, payload):
+        svc = self.shared
+        kind = parts[0]  # "segments" or "scores"
+
+        if len(parts) == 1:
+            if method == "GET":
+                return 200, ({"segments": svc.list_segments()}
+                             if kind == "segments"
+                             else {"scores": svc.list_scores()})
+            if method == "POST":
+                resource_id = self._require(
+                    payload, "segment_id" if kind == "segments" else "score_id")
+                if kind == "segments":
+                    return 200, svc.create_segment(
+                        resource_id, payload.get("text", ""))
+                return 200, svc.create_score(
+                    resource_id, payload.get("text", ""))
+            raise NotFoundError(f"no route for {method} /{kind}")
+
+        resource_id = parts[1]
+
+        if len(parts) == 2 and method == "POST":
+            if kind == "segments":
+                return 200, svc.create_segment(
+                    resource_id, payload.get("text", ""))
+            return 200, svc.create_score(
+                resource_id, payload.get("text", ""))
+
+        if len(parts) == 2 and method == "GET":
+            if kind == "segments":
+                return 200, svc.segment_snapshot(resource_id)
+            return 200, svc.score_snapshot(resource_id)
+
+        if len(parts) == 3 and parts[2] == "ops" and method == "GET":
+            since = self._int_param(
+                parse_qs(self._current_query), "since", default=0)
+            if kind == "segments":
+                engine = svc.get_segment(resource_id)
+                return 200, {"version": engine.version,
+                             "ops": engine.ops_since(since)}
+            score = svc.get_score(resource_id)
+            return 200, {"version": score.version,
+                         "ops": score.ops_since(since)}
+
+        if len(parts) == 3 and parts[2] == "undo" and method == "GET":
+            client_id = payload.get("client_id") or parse_qs(
+                self._current_query).get("client_id", [""])[0]
+            if not client_id:
+                raise ValidationError("client_id is required")
+            if kind == "segments":
+                return 200, svc.segment_undo_stack(resource_id, client_id)
+            return 200, svc.score_undo_stack(resource_id, client_id)
+
+        if len(parts) == 3 and parts[2] == "undo" and method == "POST":
+            client_id = payload.get("client_id")
+            if not client_id:
+                raise ValidationError("client_id is required")
+            if kind == "segments":
+                return 200, svc.undo_segment(
+                    resource_id, client_id, entry_id=payload.get("entry_id"),
+                    base_version=payload.get("base_version"))
+            return 200, svc.undo_score(
+                resource_id, client_id, entry_id=payload.get("entry_id"),
+                base_version=payload.get("base_version"))
+
+        if kind == "segments" and len(parts) == 3 and parts[2] == "edit" \
+                and method == "POST":
+            return 200, svc.edit_segment(
+                resource_id,
+                client_id=self._require_client(payload),
+                kind=payload.get("kind"),
+                text=payload.get("text", ""),
+                index=payload.get("index"),
+                left=payload.get("left", ""),
+                right=payload.get("right", ""),
+                affinity=payload.get("affinity", "right"),
+                count=payload.get("count"),
+                target_ids=payload.get("target_ids"),
+                expect_text=payload.get("expect_text"),
+                op_id=payload.get("op_id"),
+                base_version=payload.get("base_version"))
+
+        if kind == "scores":
+            if len(parts) == 3 and parts[2] == "edit" and method == "POST":
+                return 200, svc.edit_score(
+                    resource_id,
+                    client_id=self._require_client(payload),
+                    kind=payload.get("kind"),
+                    text=payload.get("text", ""),
+                    index=payload.get("index"),
+                    left=payload.get("left", ""),
+                    right=payload.get("right", ""),
+                    affinity=payload.get("affinity", "right"),
+                    count=payload.get("count"),
+                    target_ids=payload.get("target_ids"),
+                    expect_text=payload.get("expect_text"),
+                    op_id=payload.get("op_id"),
+                    base_version=payload.get("base_version"))
+
+            if len(parts) == 3 and parts[2] == "bind" and method == "POST":
+                return 200, svc.bind(
+                    resource_id,
+                    segment_id=self._require(payload, "segment_id"),
+                    client_id=payload.get("client_id", "server"),
+                    index=payload.get("index"),
+                    left=payload.get("left"),
+                    right=payload.get("right"),
+                    affinity=payload.get("affinity", "right"),
+                    base_version=payload.get("base_version"),
+                    op_id=payload.get("op_id"))
+
+            if len(parts) == 3 and parts[2] == "unbind" and method == "POST":
+                return 200, svc.unbind(
+                    resource_id,
+                    self._require(payload, "ref_id"),
+                    base_version=payload.get("base_version"))
+
+            if len(parts) >= 3 and parts[2] == "compositions":
+                return self._score_composition(method, parts, payload)
+
+        raise NotFoundError(f"no route for {method} /{'/'.join(parts)}")
+
+    def _score_composition(self, method, parts, payload):
+        # /scores/<score>/compositions[/<client>[/<action>]]
+        svc = self.shared
+        score_id = parts[1]
+        manager = svc.compositions(score_id)
+        if len(parts) == 3:
+            if method != "GET":
+                raise NotFoundError("no route")
+            return 200, {"compositions": manager.active()}
+        client = parts[3]
+        if len(parts) == 4 and method == "GET":
+            return 200, manager.get(client).snapshot()
+        if len(parts) != 5:
+            raise NotFoundError("no route")
+        action = parts[4]
+        if method != "POST":
+            raise NotFoundError("no route")
+        if action == "begin":
+            comp = manager.begin(
+                client,
+                left=payload.get("left"), right=payload.get("right"),
+                index=payload.get("index"),
+                affinity=payload.get("affinity", "right"),
+                target_ids=payload.get("target_ids"),
+                start=payload.get("start"), end=payload.get("end"),
+                text=payload.get("text", ""),
+                base_version=payload.get("base_version"))
+            return 200, comp.snapshot()
+        if action == "update":
+            return 200, manager.update(
+                client, payload.get("text", ""),
+                version=payload.get("version")).snapshot()
+        if action == "relocate":
+            return 200, manager.relocate(
+                client, left=payload.get("left"), right=payload.get("right"),
+                index=payload.get("index"),
+                affinity=payload.get("affinity"),
+                target_ids=payload.get("target_ids"),
+                start=payload.get("start"), end=payload.get("end"),
+                version=payload.get("version")).snapshot()
+        if action == "commit":
+            return 200, manager.commit(
+                client, text=payload.get("text"),
+                version=payload.get("version"), op_id=payload.get("op_id"))
+        if action == "cancel":
+            return 200, manager.cancel(client)
+        if action == "reopen":
+            return 200, manager.reopen(client).snapshot()
+        if action == "check":
+            return 200, manager.check(client)
+        raise NotFoundError(
+            f"unknown score composition action {action!r}",
+            actions=["begin", "update", "relocate", "commit", "cancel",
+                     "reopen", "check"])
+
+    @staticmethod
+    def _require(payload: dict, key: str):
+        value = payload.get(key)
+        if not value:
+            raise ValidationError(f"{key} is required")
+        return value
+
+    def _require_client(self, payload: dict) -> str:
+        return self._require(payload, "client_id")
+
     # -- helpers -------------------------------------------------------
     @staticmethod
     def _parse_body(body: bytes) -> dict:
@@ -283,8 +492,9 @@ class Server:
     """A threaded HTTP server around one ``Api``."""
 
     def __init__(self, api: Optional[Api] = None, host: str = "127.0.0.1",
-                 port: int = 0, text: str = ""):
-        self.api = api or Api(text=text)
+                 port: int = 0, text: str = "",
+                 state_file: Optional[str] = None):
+        self.api = api or Api(text=text, state_file=state_file)
         self.httpd = ThreadingHTTPServer((host, port), make_handler(self.api))
         self.thread: Optional[threading.Thread] = None
 
@@ -322,5 +532,6 @@ class Server:
         self.stop()
 
 
-def make_server(host: str = "127.0.0.1", port: int = 0, text: str = "") -> Server:
-    return Server(host=host, port=port, text=text)
+def make_server(host: str = "127.0.0.1", port: int = 0, text: str = "",
+                state_file: Optional[str] = None) -> Server:
+    return Server(host=host, port=port, text=text, state_file=state_file)

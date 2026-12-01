@@ -87,3 +87,24 @@ class CompositionConflict(CompositionError):
 class NoCompositionError(CompositionError):
     code = "no_composition"
     status = 404
+
+
+class NameConflict(EngineError):
+    """A score or segment id is already in use."""
+
+    code = "name_conflict"
+    status = 409
+
+
+class ReferenceConflict(EngineError):
+    """An edit crosses a reference boundary or would empty a shared segment."""
+
+    code = "reference_conflict"
+    status = 409
+
+
+class PersistenceError(EngineError):
+    """The committed state could not be durably written."""
+
+    code = "persistence_failed"
+    status = 500

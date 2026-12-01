@@ -12,6 +12,7 @@ from otscore import Engine, CompositionManager
 
 ```sh
 python3 -m otscore --port 8765 --text "hello world"
+python3 -m otscore --port 8765 --state-file ./otscore-state.json
 python3 -m unittest discover -s tests -v
 ```
 
@@ -93,6 +94,64 @@ Undo is **per user** and **inverse-of-one-edit**, never "replay an old range":
 Undo operations themselves are not pushed onto any stack (redo is out of
 scope), and an edit that has already been inverted cannot be inverted again.
 
+## Named scores and shared segments
+
+Alongside the default `/doc` entry, the service can hold any number of
+**named scores** and non-empty **shared segments**.  A segment is inserted
+into a score at a chosen gap as a **reference**; the same segment may be
+referenced by many scores and more than once inside one score.  A rendered
+reference character has a qualified id `<ref_id>/<segment_char_id>`, so the
+same segment character has a distinct identity at every connected place.
+
+### Edit classification
+
+Edits submitted to `POST /scores/<id>/edit` are routed from stable character
+ids, never raw indices:
+
+* ordinary local characters only → a **local** score edit;
+* an insertion whose two neighbours are characters of one reference, or a
+  deletion/replacement/selection fully inside one reference → an edit of that
+  **shared segment**, propagated to every still connected reference;
+* an insertion exactly at a reference boundary stays **local** (to add text at
+  a segment's first/last edge, edit the segment directly);
+* selections crossing a reference boundary or touching two references, and
+  edits that would empty a segment, are rejected with `409 reference_conflict`
+  and change nothing.
+
+Binding, unbinding and score edits take the caller's read **score**
+`base_version`; direct segment edits and segment undo take the **segment**
+version.  A stale base is `409 stale_version`.
+
+### Unbind
+
+`POST /scores/<id>/unbind` detaches one reference.  Its rendered text becomes
+ordinary local characters keeping the same qualified ids, so the place's
+character identity is preserved and the text can then be edited locally.  Later
+shared revisions and shared undos no longer reach it.
+
+### Shared undo
+
+Shared revisions land on the segment author's undo stack.  `POST
+/segments/<id>/undo` reverses the author's most recent outstanding shared
+revision with the same safety semantics as ordinary undo; when a later
+dependent edit makes the reversal unsafe it fails with a machine-readable
+`reason` and nothing changes.  Every connected reference moves together, and
+revived characters keep their original ids.  A score's own
+`POST /scores/<id>/undo` only covers local text edits; bind/unbind are not
+undo entries.
+
+### Reconnect and durability
+
+`GET /scores/<id>/ops?since=N` and `GET /segments/<id>/ops?since=N` return
+every change after the version the client already read, including
+`segment_sync` records carrying the full before/after id maps, so a client
+rebuilds the same text, character identities and reference state at every
+readable version.  Named scores, segments, references, change logs and undo
+history are persisted atomically to `--state-file` and survive a restart;
+private composition drafts are process-local by design and are not persisted.
+A failed shared revision rolls the whole service back, so all affected scores
+and segments either commit together or stay as they were.
+
 ## Units
 
 All positions are **Unicode code-point** indices (Python `str` indices), never
@@ -120,6 +179,19 @@ they cannot be encoded as UTF-8 on the wire.
 | POST | `/compositions/<client>/cancel` | discard the draft |
 | POST | `/compositions/<client>/reopen` | resume after disconnect |
 | GET | `/compositions` | public presence (no draft text) |
+| GET/POST | `/segments` | list segments / create `{"segment_id", "text"}` |
+| GET | `/segments/<id>` | segment snapshot: text, version, char ids, references |
+| POST | `/segments/<id>/edit` | direct segment edit (segment `base_version`) |
+| GET | `/segments/<id>/ops?since=N` | segment operations after a version |
+| GET/POST | `/segments/<id>/undo` | shared undo stack / reverse one shared revision |
+| GET/POST | `/scores` | list scores / create `{"score_id", "text"?}` |
+| GET | `/scores/<id>` | score snapshot with rendered chars and reference state |
+| POST | `/scores/<id>/edit` | routed local or shared edit (score `base_version`) |
+| POST | `/scores/<id>/bind` | `{"segment_id", gap, "base_version"}` → new `ref_id` |
+| POST | `/scores/<id>/unbind` | `{"ref_id", "base_version"}`; text and ids stay local |
+| GET/POST | `/scores/<id>/undo` | local undo stack / reverse one local text edit |
+| GET | `/scores/<id>/ops?since=N` | score changes (incl. `segment_sync`) after a version |
+| GET/POST | `/scores/<id>/compositions[...]` | score-scoped IME drafts: begin/get/update/relocate/commit/cancel/reopen/check |
 
 Errors are `{"error": {"code", "message", "details"}}` with a matching status:
 `400` malformed input, `404` unknown session/draft/route, `409` stale version,
@@ -128,9 +200,14 @@ anchor/dependency conflict, undo refusal, or composition conflict.
 ## Layout
 
 ```
-otscore/document.py   Engine: ordering, anchors, operations, undo
-otscore/compose.py    CompositionManager: private drafts, rebasing, conflicts
-otscore/server.py     HTTP/JSON service (Api + threaded Server)
-otscore/errors.py     error types and stable codes
-tests/test_otscore.py engine, concurrency, undo, composition, HTTP tests
+otscore/document.py     Engine: ordering, anchors, operations, undo
+otscore/compose.py      CompositionManager: private drafts, rebasing, conflicts
+otscore/sharing.py      SharedService, ScoreDoc: named scores, shared segments,
+                        references, edit routing, score drafts, shared undo
+otscore/persistence.py  atomic JSON snapshot/restore for restart durability
+otscore/server.py       HTTP/JSON service (Api + threaded Server)
+otscore/errors.py       error types and stable codes
+tests/test_otscore.py   engine, concurrency, undo, composition, HTTP tests
+tests/test_sharing.py   multi-reference edits, unbind/undo, conflicts, drafts,
+                        change-log rebuild and restart persistence
 ```

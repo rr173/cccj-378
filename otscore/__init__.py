@@ -47,6 +47,14 @@ from .compose import (
     CompositionManager,
     Conflict,
 )
+from .sharing import (
+    LocalChar,
+    RefNode,
+    ScoreDoc,
+    ScoreComposition,
+    ScoreCompositionManager,
+    SharedService,
+)
 from .server import Server, make_server
 
 __all__ = [
@@ -57,5 +65,7 @@ __all__ = [
     "Engine", "OpKind", "OpRecord", "UndoEntry", "ApplyResult",
     "ORIGIN_REMOTE", "ORIGIN_LOCAL",
     "Composition", "CompositionManager", "Conflict",
+    "LocalChar", "RefNode", "ScoreDoc", "ScoreComposition",
+    "ScoreCompositionManager", "SharedService",
     "Server", "make_server",
 ]

@@ -110,6 +110,46 @@ class MergeConflict(EngineError):
     status = 409
 
 
+class PlanNotFoundError(NotFoundError):
+    """A release plan id does not exist."""
+
+    code = "plan_not_found"
+
+
+class ReleaseNotFoundError(NotFoundError):
+    """A performance release id (or a plan's release) does not exist."""
+
+    code = "release_not_found"
+
+
+class PhraseNotFoundError(NotFoundError):
+    """A phrase id does not exist inside the referenced plan."""
+
+    code = "phrase_not_found"
+
+
+class NotAuthorizedError(EngineError):
+    """The caller's ``client_id`` is not the designated role holder."""
+
+    code = "not_authorized"
+    status = 403
+
+
+class PhraseRangeError(EngineError):
+    """A phrase's endpoint ids are not visible or not in order."""
+
+    code = "phrase_range_invalid"
+    status = 409
+
+
+class PublishBlockedError(EngineError):
+    """A plan cannot be published because some required phrases lack a
+    currently valid signature."""
+
+    code = "publish_blocked"
+    status = 409
+
+
 class PersistenceError(EngineError):
     """The committed state could not be durably written."""
 

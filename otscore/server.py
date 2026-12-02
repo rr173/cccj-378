@@ -28,6 +28,11 @@ Named scores and shared segments live under /scores and /segments; trial
 drafts (试编稿) live under /scores/<id>/trials and /trials: open, read, edit,
 preview, merge and discard.
 
+Performance releases (演出版发布) live under /plans and /releases: create a
+fixed proofreading plan, sign its phrases as the designated proofreader,
+query live ranges/signature status, and publish once into a frozen edition
+readable by release number.
+
 Errors are JSON ``{"error": {"code", "message", "details"}}`` with a status
 code suited to the failure (409 for conflicts, 400 for malformed input,
 404 for unknown sessions/drafts).
@@ -46,6 +51,7 @@ from .compose import CompositionManager
 from .document import Engine
 from .errors import EngineError, NotFoundError, ValidationError
 from .persistence import atomic_write, read_state
+from .release import ReleaseService
 from .sharing import SharedService
 
 MAX_BODY = 4 * 1024 * 1024
@@ -60,6 +66,7 @@ class Api:
         self.engine = engine if engine is not None else Engine(text)
         self.compositions = CompositionManager(self.engine)
         self.state_file = state_file
+        saved_state: dict = {}
         if shared is not None:
             self.shared = shared
         else:
@@ -69,9 +76,14 @@ class Api:
 
             self.shared = SharedService(persist=persist if state_file else None)
             if state_file:
-                saved = read_state(state_file)
-                if saved:
-                    self.shared.install_state(saved)
+                saved_state = read_state(state_file)
+                if saved_state:
+                    self.shared.install_state(saved_state)
+        # Release plans / signatures / performance editions live alongside
+        # the shared score state and are persisted in the same atomic file.
+        self.releases = ReleaseService(self.shared)
+        if state_file and saved_state:
+            self.releases.install_state(saved_state.get("releases") or {})
         self.lock = threading.RLock()
         self._seen = 0
 
@@ -133,6 +145,9 @@ class Api:
 
         if parts == ["trials"] and method == "GET":
             return 200, {"trials": self.shared.list_trials()}
+
+        if parts and parts[0] in ("plans", "releases"):
+            return self._release_route(method, parts, payload)
 
         if parts and parts[0] in ("segments", "scores"):
             return self._shared_route(method, parts, payload)
@@ -362,6 +377,57 @@ class Api:
                 return self._score_composition(method, parts, payload)
 
         raise NotFoundError(f"no route for {method} /{'/'.join(parts)}")
+
+    # -- release plans and performance editions -------------------------
+    def _release_route(self, method: str, parts, payload: dict):
+        rel = self.releases
+
+        if parts[0] == "plans":
+            if len(parts) == 1:
+                if method == "GET":
+                    return 200, {"plans": rel.list_plans()}
+                if method == "POST":
+                    return 200, rel.create_plan(payload)
+                raise NotFoundError(
+                    f"no route for {method} /plans")
+
+            plan_id = parts[1]
+
+            if len(parts) == 2:
+                if method == "GET":
+                    return 200, rel.get_plan(plan_id)
+                raise NotFoundError(
+                    f"no route for {method} /plans/{plan_id}")
+
+            if len(parts) == 3 and parts[2] == "publish" \
+                    and method == "POST":
+                return 200, rel.publish(
+                    plan_id, client_id=payload.get("client_id"))
+
+            if len(parts) == 3 and parts[2] == "release" \
+                    and method == "GET":
+                return 200, rel.get_plan_release(plan_id)
+
+            if len(parts) == 5 and parts[2] == "phrases" \
+                    and parts[4] == "sign" and method == "POST":
+                return 200, rel.sign(
+                    plan_id, parts[3],
+                    client_id=payload.get("client_id"),
+                    base_version=payload.get(
+                        "base_version", payload.get("read_version")))
+
+            raise NotFoundError(
+                f"no route for {method} /{'/'.join(parts)}")
+
+        # /releases[<release_id>]
+        if len(parts) == 1:
+            if method == "GET":
+                return 200, {"releases": rel.list_releases()}
+            raise NotFoundError(f"no route for {method} /releases")
+        if len(parts) == 2 and method == "GET":
+            return 200, rel.get_release(parts[1])
+        raise NotFoundError(
+            f"no route for {method} /{'/'.join(parts)}")
 
     def _score_trial(self, method, parts, payload):
         # /scores/<score>/trials[/<trial>[/<action>]]

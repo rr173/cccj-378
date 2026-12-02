@@ -20,6 +20,7 @@ from typing import Dict
 
 from .document import CharRecord, Engine, OpKind, OpRecord, UndoEntry
 from .errors import PersistenceError, ValidationError
+from .release import release_store_to_dict
 from .sharing import LocalChar, LocalUndoEntry, RefNode, ScoreDoc
 from .trial import export_trial, import_trial
 
@@ -158,6 +159,8 @@ def export_state(service) -> dict:
                    for sid, score in service._scores.items()},
         "trials": {tid: export_trial(trial)
                    for tid, trial in getattr(service, "_trials", {}).items()},
+        "releases": release_store_to_dict(
+            getattr(service, "_release_store", None)),
     }
 
 

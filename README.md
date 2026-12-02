@@ -212,6 +212,155 @@ stay connected and keep following shared revisions.  A trial merge is never
 placed on the ordinary per-user undo stack.  Open trials and their merged
 status are persisted and survive a restart.
 
+## Performance releases (演出版发布)
+
+Before a rehearsal the leader finalises several part scores as one set.  The
+release workflow layers *plans*, *phrase signatures* and frozen *releases* on
+top of the named-score engine; it is implemented in `otscore/release.py` and
+uses the same `client_id` values that identify editors, so the leader and the
+designated proofreaders are just clients.
+
+### Plans and fixed phrases
+
+`POST /plans` creates a plan.  The body lists the participating **named
+scores**; each entry carries the score's **read version** (`read_version`,
+which must equal the score's current version exactly as for edits and binds)
+and at least one **phrase** (乐句):
+
+```json
+{
+  "plan_id": "rehearsal-2026-12",
+  "leader_id": "conductor",
+  "scores": [
+    {
+      "score_id": "violin1",
+      "read_version": 1,
+      "phrases": [
+        {
+          "name": "呈示句·跨共享段",
+          "start_id": "init:0",
+          "end_id": "ref-1/init:1",
+          "proofreader_id": "violin-proof"
+        }
+      ]
+    }
+  ]
+}
+```
+
+* Endpoint ids are the rendered character ids from `GET /scores/<id>`
+  (qualified `<ref_id>/<segment_char_id>` inside a reference).  Both ends
+  must be visible at the submitted read state and ordered
+  (`start_position <= end_position`); the two ends may be the same id, so a
+  single character is a valid phrase.  Failure is `409 phrase_range_invalid`.
+* A phrase may run across ordinary local text and one or more shared
+  references, and phrases may overlap each other freely (each has its own
+  id, name and proofreader).
+* Once created the requirements are fixed: there is no update endpoint for
+  phrases; only new signatures are appended and the plan moves to
+  `published` at most once.  An explicit `plan_id` must match the usual
+  id rules and is unique (`409 name_conflict`); omitting it assigns
+  `plan-<n>`.
+
+`GET /plans` lists plans with counts; `GET /plans/<plan_id>` returns every
+phrase together with its **live range** (`visible`, `order_ok`,
+`start_position`, `end_position`, `text`, recomputed from the current score)
+and the current signature (or `null`).
+
+### Signing and the validity latch
+
+The designated proofreader signs the phrase against the score version they
+just read:
+
+```sh
+curl -s localhost:8765/scores/violin1 | jq .version
+curl -X POST localhost:8765/plans/rehearsal-2026-12/phrases/phrase-1/sign \
+  -H 'Content-Type: application/json' \
+  -d '{"client_id": "violin-proof", "base_version": 1}'
+```
+
+`client_id` must equal the phrase's `proofreader_id` (`403 not_authorized`),
+and `base_version` must be the current score version (`409 stale_version`);
+`read_version` is accepted as an alias.  The signature records the inclusive
+span's covered **facts** at signing time -- for every rendered character
+between the endpoints: `id` (identity), `ch` (content) and
+`scope`/`ref_id`/`segment_cid` (reference attribution).
+
+Every committed main-score change goes through `ScoreDoc._bump`, and the
+release service subscribes to that hook.  Immediately after each commit the
+current signature's endpoint-bounded span is compared with the signed facts;
+a mismatch or a missing endpoint **latches the signature invalid forever**
+(`status: "invalid"`, `invalid_reason` is `span_changed` or
+`endpoint_missing`, plus the offending record's `seq`/`kind`):
+
+* an insert/delete/replace inside the span, a shared-segment revision
+  propagated through a connected reference (including shared undo), an
+  in-place unbind (the ids stay but the attribution changes from reference
+  to local), a confirmed score composition or a trial merge that lands on
+  the main score all invalidate exactly when they change the covered facts;
+* changes outside the endpoint window do not -- including inserts or
+  deletions immediately adjacent to an endpoint but outside the span;
+* private trial edits/previews and private IME-composition preview updates
+  never bump a main score and therefore never affect a signature;
+* deleting a character and undoing the deletion to restore the same id, or
+  editing and restoring the same content, does **not** clear the latch: the
+  offending commit remains in the score change log and the latch is
+  persisted.  When the endpoints are present again the proofreader can call
+  `sign` at the current version; the new signature replaces the current one
+  (the signing history is retained) and the phrase is valid again.
+
+### Publishing the edition
+
+When every phrase of the plan has a valid current signature the leader
+publishes (the caller's `client_id` must equal `leader_id`, else
+`403 not_authorized`):
+
+```sh
+curl -X POST localhost:8765/plans/rehearsal-2026-12/publish \
+  -H 'Content-Type: application/json' -d '{"client_id": "conductor"}'
+```
+
+Validation and the freeze run inside the shared service lock (and the API's
+global request lock), so all phrases are checked and every score is captured
+against **one** service state even while other clients are editing the
+parts.  On success the response is the release with a server-assigned
+`release_id` (`release-<n>`, the 发布编号).  Each participating score is
+captured in full at publish time:
+
+* `source_version` -- the score's version at publication (plus the plan's
+  `plan_read_version`);
+* `text` and `chars` -- the complete rendered content with every character
+  identity and its `scope`/`ref_id`/`segment_cid`;
+* `references` and `reference_states` -- the reference placement and each
+  referenced segment's version and text at that moment;
+* `phrases` -- the phrase requirements plus the exact **adopted
+  signatures** (with their signed versions and fact lists).
+
+If any phrase lacks a valid signature the request fails with
+`409 publish_blocked`; `error.details.blocked` lists every stuck phrase with
+its `phrase_id`, `name`, `score_id`, `proofreader_id` and machine-readable
+`reason` (`unsigned`, `span_changed`, `endpoint_missing`, ...).  The plan
+is kept open for supplementary signing and the request can simply be retried.
+A durability failure while writing the release rolls the in-memory publish
+result back as well, so no release is left behind and the plan can be
+retried.
+
+A plan publishes at most once: any later publish by the leader returns the
+original release (with `"repeated": true`); `GET /releases/<release_id>`
+reads the frozen edition and `GET /plans/<plan_id>/release` reaches the same
+object.  Plans, signatures and releases are serialized into the same atomic
+`--state-file` document as scores, segments and trials and survive restart;
+because a release is a self-contained snapshot, later edits to the main
+scores or shared sources -- including restarts -- can never rewrite a
+published edition.
+
+A runnable end-to-end walk-through is `examples/release_workflow.py` and the
+behaviour is covered by `tests/test_release.py` (creation validation,
+signing authorization/versions, every invalidation and no-revival rule,
+overlapping phrases, cross-reference attribution, trial/composition
+boundaries, blocked publish, idempotency, freeze immutability, restart
+durability, write-failure rollback and concurrent editors).
+
 ## Units
 
 All positions are **Unicode code-point** indices (Python `str` indices), never
@@ -259,11 +408,22 @@ they cannot be encoded as UTF-8 on the wire.
 | POST | `/scores/<id>/trials/<tid>/preview` | net-change items with applicability against the current main score |
 | POST | `/scores/<id>/trials/<tid>/merge` | `{"selected", "score_version", "trial_version"}`; one score commit |
 | POST | `/scores/<id>/trials/<tid>/discard` | delete an open trial without merging |
+| GET | `/plans` | list release plans with phrase/signature counts |
+| POST | `/plans` | create a release plan: `{"leader_id", "plan_id"?, "scores":[{"score_id","read_version","phrases":[{"name","start_id","end_id","proofreader_id"}]}]}` (`plan_id` optional) |
+| GET | `/plans/<plan_id>` | plan detail: every phrase's live range and current signature status |
+| POST | `/plans/<plan_id>/phrases/<phrase_id>/sign` | `{"client_id", "base_version"}` (`read_version` alias); the designated proofreader signs |
+| POST | `/plans/<plan_id>/publish` | `{"client_id"}` (the leader); freeze the performance edition |
+| GET | `/plans/<plan_id>/release` | the published release of a plan (404 until published) |
+| GET | `/releases` | list published performance editions |
+| GET | `/releases/<release_id>` | the frozen edition: full per-score content, versions, identities, reference state and adopted signatures |
 
 Errors are `{"error": {"code", "message", "details"}}` with a matching status:
-`400` malformed input, `404` unknown session/draft/route, `409` stale version,
+`400` malformed input, `403` `not_authorized` (wrong proofreader/leader), `404`
+unknown session/draft/route/plan/release/phrase/score, `409` stale version,
 anchor/dependency conflict, undo refusal, composition conflict, reference
-conflict or trial-merge conflict (`merge_conflict`).
+conflict, trial-merge conflict (`merge_conflict`), phrase endpoints not visible
+or out of order (`phrase_range_invalid`) or publish with stuck phrases
+(`publish_blocked`).
 
 ## Layout
 
@@ -272,16 +432,22 @@ otscore/document.py     Engine: ordering, anchors, operations, undo
 otscore/compose.py      CompositionManager: private drafts, rebasing, conflicts
 otscore/sharing.py      SharedService, ScoreDoc: named scores, shared segments,
                         references, edit routing, score drafts, shared undo,
-                        trial-draft workflow and merge
+                        trial-draft workflow and merge, score change listeners
 otscore/trial.py        TrialDoc: frozen trial copies, identity-based diffs,
                         applicability checks and the one-commit merge
+otscore/release.py      ReleaseService: plans, fixed phrases, proofreading
+                        signatures with the invalidation latch, one-shot
+                        publication and immutable frozen releases
 otscore/persistence.py  atomic JSON snapshot/restore for restart durability
 otscore/server.py       HTTP/JSON service (Api + threaded Server)
 otscore/errors.py       error types and stable codes
-examples/trial_workflow.py  runnable HTTP walk-through of a trial merge
+examples/trial_workflow.py     runnable HTTP walk-through of a trial merge
+examples/release_workflow.py   runnable HTTP walk-through of plan/sign/publish
 tests/test_otscore.py   engine, concurrency, undo, composition, HTTP tests
 tests/test_sharing.py   multi-reference edits, unbind/undo, conflicts, drafts,
                         change-log rebuild and restart persistence
 tests/test_trial.py     trial isolation, induction, applicability, merge,
                         durability and HTTP tests
+tests/test_release.py   plans, signatures, invalidation rules, publication,
+                        idempotency, freeze, restart durability and concurrency
 ```

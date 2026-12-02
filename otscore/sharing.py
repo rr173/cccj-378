@@ -184,6 +184,9 @@ class ScoreDoc:
         self._stack: List[LocalUndoEntry] = stack if stack is not None else []
         self._counters = counters or {"char": 0, "ref": 0, "entry": 0}
         self._seq = version
+        # Observers (e.g. the release/signature service) are invoked after
+        # every committed score bump, with the freshly rebuilt view.
+        self.change_listeners: List[Callable[["ScoreDoc", dict], None]] = []
         if not self._records and text:
             self._records.append({
                 "kind": "init", "seq": 0,
@@ -485,6 +488,8 @@ class ScoreDoc:
         record["seq"] = self._seq
         self._records.append(record)
         self._rebuild_view()
+        for listener in tuple(self.change_listeners):
+            listener(self, record)
 
     def apply_local(
         self, *, client_id: str, kind: OpKind, text: str = "",
@@ -1145,12 +1150,29 @@ class SharedService:
         self._counters = {"ref": 0, "op": 0, "trial": 0}
         self.lock = threading.RLock()
         self._persist_cb = persist
+        # Global observers of every committed main-score bump.  Each score also
+        # carries the fan-out bound below, so scores created or restored later
+        # notify the same listeners.
+        self._score_listeners: List[Callable[[ScoreDoc, dict], None]] = []
+        self._score_fanout: Callable[[ScoreDoc, dict], None] = \
+            self._notify_score_change
+        # Optional rollback hook for auxiliary durable stores (release plans).
+        self._restore_releases_snapshot: Optional[Callable[[Optional[dict]], None]] = None
 
     # -- persistence boundary ------------------------------------------
     def _persist(self, snapshot_state: Callable[[], dict]) -> None:
         if self._persist_cb is None:
             return
         self._persist_cb(snapshot_state())
+
+    def add_score_listener(self, callback: Callable[[ScoreDoc, dict], None]) -> None:
+        """Subscribe to every committed change of every named score."""
+        with self.lock:
+            self._score_listeners.append(callback)
+
+    def _notify_score_change(self, score: ScoreDoc, record: dict) -> None:
+        for callback in tuple(self._score_listeners):
+            callback(score, record)
 
     # -- listings / lookups --------------------------------------------
     def list_segments(self) -> List[dict]:
@@ -1233,6 +1255,8 @@ class SharedService:
     def _attach(self, score: ScoreDoc) -> None:
         score._segment_lookup = lambda sid: self.get_segment(sid)
         score.refresh()
+        if self._score_fanout not in score.change_listeners:
+            score.change_listeners.append(self._score_fanout)
 
     def compositions(self, score_id: str) -> ScoreCompositionManager:
         return self._compositions[score_id]
@@ -1624,5 +1648,11 @@ class _Transaction:
         for sid, manager in self.service._compositions.items():
             manager.score = self.service._scores[sid]
             manager._committer = self.service._commit_composition
+        # Roll back auxiliary stores (release plans/signature latches) that
+        # observers may have updated while the failed transaction was open.
+        restore_releases = getattr(
+            self.service, "_restore_releases_snapshot", None)
+        if callable(restore_releases):
+            restore_releases(self.snapshot.get("releases"))
         return False
 

@@ -32,6 +32,12 @@ from .errors import (
     StaleCompositionVersion,
     CompositionConflict,
     NoCompositionError,
+    PlanNotFoundError,
+    ReleaseNotFoundError,
+    PhraseNotFoundError,
+    NotAuthorizedError,
+    PhraseRangeError,
+    PublishBlockedError,
 )
 from .document import (
     Engine,
@@ -55,6 +61,7 @@ from .sharing import (
     ScoreCompositionManager,
     SharedService,
 )
+from .release import ReleaseService, ReleasePlan, Release, Phrase, Signature
 from .trial import TrialDoc, TrialState, DraftChar, DraftRef
 from .server import Server, make_server
 
@@ -63,11 +70,14 @@ __all__ = [
     "StaleVersionError", "ConflictError", "DependencyError",
     "UndoUnavailableError", "CompositionError", "StaleCompositionVersion",
     "CompositionConflict", "NoCompositionError",
+    "PlanNotFoundError", "ReleaseNotFoundError", "PhraseNotFoundError",
+    "NotAuthorizedError", "PhraseRangeError", "PublishBlockedError",
     "Engine", "OpKind", "OpRecord", "UndoEntry", "ApplyResult",
     "ORIGIN_REMOTE", "ORIGIN_LOCAL",
     "Composition", "CompositionManager", "Conflict",
     "LocalChar", "RefNode", "ScoreDoc", "ScoreComposition",
     "ScoreCompositionManager", "SharedService",
+    "ReleaseService", "ReleasePlan", "Release", "Phrase", "Signature",
     "TrialDoc", "TrialState", "DraftChar", "DraftRef",
     "Server", "make_server",
 ]

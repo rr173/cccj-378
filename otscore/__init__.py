@@ -55,6 +55,7 @@ from .sharing import (
     ScoreCompositionManager,
     SharedService,
 )
+from .trial import TrialDoc, TrialState, DraftChar, DraftRef
 from .server import Server, make_server
 
 __all__ = [
@@ -67,5 +68,6 @@ __all__ = [
     "Composition", "CompositionManager", "Conflict",
     "LocalChar", "RefNode", "ScoreDoc", "ScoreComposition",
     "ScoreCompositionManager", "SharedService",
+    "TrialDoc", "TrialState", "DraftChar", "DraftRef",
     "Server", "make_server",
 ]

@@ -21,8 +21,9 @@ from typing import Dict
 from .document import CharRecord, Engine, OpKind, OpRecord, UndoEntry
 from .errors import PersistenceError, ValidationError
 from .sharing import LocalChar, LocalUndoEntry, RefNode, ScoreDoc
+from .trial import export_trial, import_trial
 
-STATE_FORMAT = 1
+STATE_FORMAT = 2
 
 
 # ----------------------------------------------------------------------
@@ -155,11 +156,13 @@ def export_state(service) -> dict:
                      for sid, engine in service._segments.items()},
         "scores": {sid: _export_score(score)
                    for sid, score in service._scores.items()},
+        "trials": {tid: export_trial(trial)
+                   for tid, trial in getattr(service, "_trials", {}).items()},
     }
 
 
 def import_state(state: dict) -> dict:
-    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT:
+    if not isinstance(state, dict) or state.get("format") not in (1, STATE_FORMAT):
         raise ValidationError("unrecognised persisted state format")
     segments: Dict[str, Engine] = {
         sid: _import_engine(payload)
@@ -169,10 +172,15 @@ def import_state(state: dict) -> dict:
         sid: _import_score(payload)
         for sid, payload in state.get("scores", {}).items()
     }
+    trials = {
+        tid: import_trial(payload)
+        for tid, payload in state.get("trials", {}).items()
+    }
     return {
         "segments": segments,
         "scores": scores,
-        "counters": dict(state.get("counters", {"ref": 0, "op": 0})),
+        "trials": trials,
+        "counters": dict(state.get("counters", {"ref": 0, "op": 0, "trial": 0})),
     }
 
 

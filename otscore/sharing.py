@@ -56,6 +56,7 @@ from .errors import (
     UndoUnavailableError,
     ValidationError,
 )
+from .trial import TrialDoc, merge_into_score
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -1140,7 +1141,8 @@ class SharedService:
         self._segments: Dict[str, Engine] = {}
         self._scores: Dict[str, ScoreDoc] = {}
         self._compositions: Dict[str, ScoreCompositionManager] = {}
-        self._counters = {"ref": 0, "op": 0}
+        self._trials: Dict[str, TrialDoc] = {}
+        self._counters = {"ref": 0, "op": 0, "trial": 0}
         self.lock = threading.RLock()
         self._persist_cb = persist
 
@@ -1234,6 +1236,112 @@ class SharedService:
 
     def compositions(self, score_id: str) -> ScoreCompositionManager:
         return self._compositions[score_id]
+
+    # -- trial drafts ----------------------------------------------------
+    def open_trial(self, score_id: str, *, client_id: str,
+                   trial_id: Optional[str] = None,
+                   base_version: Optional[int] = None) -> dict:
+        with self.lock:
+            score = self.get_score(score_id)
+            _check_base(base_version, score.version, "score")
+            if not client_id or not isinstance(client_id, str):
+                raise ValidationError("client_id must be a non-empty string")
+            if trial_id is not None:
+                _check_name(trial_id, "trial_id")
+            with self._transaction():
+                if trial_id is None:
+                    self._counters["trial"] = self._counters.get("trial", 0) + 1
+                    trial_id = f"trial-{self._counters['trial']}"
+                elif trial_id in self._trials:
+                    raise NameConflict(
+                        f"trial {trial_id!r} already exists", trial_id=trial_id)
+                trial = TrialDoc.open(trial_id, score, client_id)
+                self._trials[trial_id] = trial
+                self._safe_persist()
+            return trial.snapshot()
+
+    def get_trial(self, trial_id: str) -> TrialDoc:
+        trial = self._trials.get(trial_id)
+        if trial is None:
+            raise NotFoundError(f"unknown trial {trial_id!r}", trial_id=trial_id)
+        return trial
+
+    def list_trials(self, score_id: Optional[str] = None) -> List[dict]:
+        with self.lock:
+            trials = self._trials.values()
+            if score_id is not None:
+                trials = [t for t in trials if t.state.score_id == score_id]
+            return [{
+                "trial_id": t.state.trial_id,
+                "score_id": t.state.score_id,
+                "client_id": t.state.client_id,
+                "status": t.state.status,
+                "version": t.version,
+                "base_score_version": t.state.base_score_version,
+            } for t in trials]
+
+    def trial_snapshot(self, trial_id: str) -> dict:
+        with self.lock:
+            return self.get_trial(trial_id).snapshot()
+
+    def edit_trial(self, trial_id: str, *, client_id: str, kind, text="",
+                   index=None, left=None, right=None, affinity="right",
+                   count=None, target_ids=None,
+                   expect_text=None) -> dict:
+        with self.lock:
+            trial = self.get_trial(trial_id)
+            with self._transaction():
+                record = trial.edit(
+                    client_id=client_id, kind=kind, text=text, index=index,
+                    left=left or "", right=right or "", affinity=affinity,
+                    count=count, target_ids=target_ids,
+                    expect_text=expect_text)
+                self._safe_persist()
+            return {"trial": trial.snapshot(), "record": record}
+
+    def preview_trial(self, trial_id: str) -> dict:
+        with self.lock:
+            trial = self.get_trial(trial_id)
+            score = self.get_score(trial.state.score_id)
+            return trial.preview(score)
+
+    def merge_trial(self, trial_id: str, *, selected, score_version=None,
+                    trial_version=None, client_id: Optional[str] = None,
+                    op_id=None) -> dict:
+        with self.lock:
+            trial = self.get_trial(trial_id)
+            score = self.get_score(trial.state.score_id)
+            if trial.state.status != "open":
+                raise ValidationError(
+                    "this trial is already closed", status=trial.state.status)
+            if score_version is None or trial_version is None:
+                raise ValidationError(
+                    "a merge needs both the score_version and trial_version "
+                    "of the preview it was prepared from")
+            with self._transaction():
+                op_id = self._op_id(op_id, "trial")
+                record = merge_into_score(
+                    trial, score, selected,
+                    score_version=score_version, trial_version=trial_version,
+                    client_id=client_id or trial.state.client_id,
+                    op_id=op_id,
+                    new_local_id=lambda n: score._new_local_ids(n))
+                trial.state.status = "merged"
+                trial.state.merged_into_version = score.version
+                trial.state.merge_record = {
+                    "seq": record["seq"], "op_id": record["op_id"],
+                    "selected_item_ids": record["selected_item_ids"]}
+                self._safe_persist()
+            return {"score": score.snapshot(), "record": record,
+                    "trial": trial.snapshot()}
+
+    def discard_trial(self, trial_id: str) -> dict:
+        with self.lock:
+            trial = self.get_trial(trial_id)
+            with self._transaction():
+                del self._trials[trial_id]
+                self._safe_persist()
+            return {"discarded": True, "trial_id": trial_id}
 
     # -- op ids ---------------------------------------------------------
     def _op_id(self, hint: Optional[str], kind: str) -> str:
@@ -1445,6 +1553,7 @@ class SharedService:
         self._segments = restored["segments"]
         self._scores = restored["scores"]
         self._counters = restored["counters"]
+        self._trials = restored.get("trials", {})
         self._compositions = {}
         for sid, score in self._scores.items():
             self._attach(score)
@@ -1498,12 +1607,13 @@ class _Transaction:
         if exc is None:
             return False
         # Any failure inside the transaction (including a durability failure):
-        # every score and segment return to their pre-transaction state.
+        # every score, segment and trial return to their pre-transaction state.
         from .persistence import import_state
         restored = import_state(self.snapshot)
         self.service._segments = restored["segments"]
         self.service._scores = restored["scores"]
         self.service._counters = restored["counters"]
+        self.service._trials = restored.get("trials", {})
         for score in self.service._scores.values():
             self.service._attach(score)
         existing = self.service._compositions

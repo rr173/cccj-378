@@ -103,6 +103,13 @@ class ReferenceConflict(EngineError):
     status = 409
 
 
+class MergeConflict(EngineError):
+    """A trial merge selected an item that no longer applies to the score."""
+
+    code = "merge_conflict"
+    status = 409
+
+
 class PersistenceError(EngineError):
     """The committed state could not be durably written."""
 

@@ -152,6 +152,66 @@ private composition drafts are process-local by design and are not persisted.
 A failed shared revision rolls the whole service back, so all affected scores
 and segments either commit together or stay as they were.
 
+## Trial drafts (试编稿)
+
+A *trial* is a private, independently editable copy of one named score opened
+from the score's current version (`POST /scores/<id>/trials` with the read
+score `base_version`).  It is the workflow for "try an arrangement, then keep
+only the parts that work":
+
+* the trial renders every reference from a **snapshot frozen at opening**, so
+  editing the trial never touches the main score or a shared segment, later
+  main-score edits never carry into the trial, and a later shared revision
+  never changes what the trial shows;
+* the trial has its own monotonic `version` and is read separately
+  (`GET /scores/<id>/trials/<tid>`).  It accepts ordinary local text edits and
+  edits inside one reference through the same reference-boundary
+  classification as `POST /scores/<id>/edit`; an edit crossing a reference
+  boundary is `409 reference_conflict`, and every reference must keep at least
+  one of its original characters;
+* the main score keeps accepting edits while a trial is open.
+
+### Preview: net changes by character identity
+
+`POST /scores/<id>/trials/<tid>/preview` diffs the trial against the
+*character-identity sequence* captured at opening and lists the net changes
+so far.  Ordinary local text changes are split into hunks by surviving
+original characters and by reference boundaries; each hunk is one item, and
+every rewritten reference is one item of its own.  Characters inserted and
+then deleted inside the trial do not appear, while replacing an original
+character with a literal-identical new character still counts (identity, not
+glyphs, drives the diff).  Every item is then evaluated against the *current*
+main score and carries `applicable`, a machine-readable `conflict_reason`,
+and enough `location`/text/id detail to verify position and content:
+
+* a local delete/replace applies only when its original target characters are
+  still **local** in the main score and still contiguous in their original
+  order — adjacent edits outside the target are preserved;
+* a pure local insert applies only when its opening-time left and right
+  neighbours are still adjacent in the main score; document edges follow the
+  same rule;
+* a reference rewrite applies only when the same reference is still connected
+  and its rendered identity sequence is exactly the one captured at opening.
+
+### Merge: one commit, all-or-nothing per request
+
+`POST /scores/<id>/trials/<tid>/merge` carries the `score_version` and
+`trial_version` of the preview plus a non-empty `selected` list of item ids.
+Every selected item is located against the same main-score state the preview
+used: if any selected item conflicts, or either version has moved, the whole
+request is rejected (`409 merge_conflict` / `stale_version`), nothing changes
+and the trial is retained for a fresh preview.  Unselected items never block a
+merge.  On success the trial is closed and the selected changes land on the
+main score as a single `trial_merge` record (one score version bump) whose
+`before`/`after` id maps and reference lists let a client replaying from an
+older version rebuild the exact text, character identities and reference
+state.  A reference rewrite detaches just that one reference into local text
+and applies the trial's wording while keeping the identities of the
+characters the trial did not change; other references to the same segment
+stay connected and keep following shared revisions.  A trial merge is never
+placed on the ordinary per-user undo stack.  Open trials and their merged
+status are persisted and survive a restart.
+
 ## Units
 
 All positions are **Unicode code-point** indices (Python `str` indices), never
@@ -192,10 +252,18 @@ they cannot be encoded as UTF-8 on the wire.
 | GET/POST | `/scores/<id>/undo` | local undo stack / reverse one local text edit |
 | GET | `/scores/<id>/ops?since=N` | score changes (incl. `segment_sync`) after a version |
 | GET/POST | `/scores/<id>/compositions[...]` | score-scoped IME drafts: begin/get/update/relocate/commit/cancel/reopen/check |
+| GET | `/trials` | list all trial drafts across scores |
+| GET/POST | `/scores/<id>/trials` | list the score's trials / open `{"client_id", "base_version", "trial_id"?}` |
+| GET | `/scores/<id>/trials/<tid>` | trial snapshot: own version, frozen text, chars and references |
+| POST | `/scores/<id>/trials/<tid>/edit` | trial edit using the same anchors and routing rules as score edits |
+| POST | `/scores/<id>/trials/<tid>/preview` | net-change items with applicability against the current main score |
+| POST | `/scores/<id>/trials/<tid>/merge` | `{"selected", "score_version", "trial_version"}`; one score commit |
+| POST | `/scores/<id>/trials/<tid>/discard` | delete an open trial without merging |
 
 Errors are `{"error": {"code", "message", "details"}}` with a matching status:
 `400` malformed input, `404` unknown session/draft/route, `409` stale version,
-anchor/dependency conflict, undo refusal, or composition conflict.
+anchor/dependency conflict, undo refusal, composition conflict, reference
+conflict or trial-merge conflict (`merge_conflict`).
 
 ## Layout
 
@@ -203,11 +271,17 @@ anchor/dependency conflict, undo refusal, or composition conflict.
 otscore/document.py     Engine: ordering, anchors, operations, undo
 otscore/compose.py      CompositionManager: private drafts, rebasing, conflicts
 otscore/sharing.py      SharedService, ScoreDoc: named scores, shared segments,
-                        references, edit routing, score drafts, shared undo
+                        references, edit routing, score drafts, shared undo,
+                        trial-draft workflow and merge
+otscore/trial.py        TrialDoc: frozen trial copies, identity-based diffs,
+                        applicability checks and the one-commit merge
 otscore/persistence.py  atomic JSON snapshot/restore for restart durability
 otscore/server.py       HTTP/JSON service (Api + threaded Server)
 otscore/errors.py       error types and stable codes
+examples/trial_workflow.py  runnable HTTP walk-through of a trial merge
 tests/test_otscore.py   engine, concurrency, undo, composition, HTTP tests
 tests/test_sharing.py   multi-reference edits, unbind/undo, conflicts, drafts,
                         change-log rebuild and restart persistence
+tests/test_trial.py     trial isolation, induction, applicability, merge,
+                        durability and HTTP tests
 ```

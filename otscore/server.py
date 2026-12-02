@@ -24,6 +24,10 @@ POST /compositions/<client>/cancel     discard
 POST /compositions/<client>/reopen     resume after a disconnect
 GET  /compositions                     public presence (never draft text)
 
+Named scores and shared segments live under /scores and /segments; trial
+drafts (试编稿) live under /scores/<id>/trials and /trials: open, read, edit,
+preview, merge and discard.
+
 Errors are JSON ``{"error": {"code", "message", "details"}}`` with a status
 code suited to the failure (409 for conflicts, 400 for malformed input,
 404 for unknown sessions/drafts).
@@ -126,6 +130,9 @@ class Api:
         if len(parts) == 3 and parts[0] == "compositions":
             client, action = parts[1], parts[2]
             return self._composition(method, client, action, payload)
+
+        if parts == ["trials"] and method == "GET":
+            return 200, {"trials": self.shared.list_trials()}
 
         if parts and parts[0] in ("segments", "scores"):
             return self._shared_route(method, parts, payload)
@@ -348,10 +355,64 @@ class Api:
                     self._require(payload, "ref_id"),
                     base_version=payload.get("base_version"))
 
+            if len(parts) >= 3 and parts[2] == "trials":
+                return self._score_trial(method, parts, payload)
+
             if len(parts) >= 3 and parts[2] == "compositions":
                 return self._score_composition(method, parts, payload)
 
         raise NotFoundError(f"no route for {method} /{'/'.join(parts)}")
+
+    def _score_trial(self, method, parts, payload):
+        # /scores/<score>/trials[/<trial>[/<action>]]
+        svc = self.shared
+        score_id = parts[1]
+        if len(parts) == 3:
+            if method == "GET":
+                return 200, {"trials": svc.list_trials(score_id)}
+            if method == "POST":
+                return 200, svc.open_trial(
+                    score_id,
+                    client_id=self._require_client(payload),
+                    trial_id=payload.get("trial_id"),
+                    base_version=payload.get("base_version"))
+            raise NotFoundError("no route")
+        trial_id = parts[3]
+        if len(parts) == 4:
+            if method != "GET":
+                raise NotFoundError("no route")
+            return 200, svc.trial_snapshot(trial_id)
+        if len(parts) != 5 or method != "POST":
+            raise NotFoundError("no route")
+        action = parts[4]
+        if action == "edit":
+            return 200, svc.edit_trial(
+                trial_id,
+                client_id=self._require_client(payload),
+                kind=payload.get("kind"),
+                text=payload.get("text", ""),
+                index=payload.get("index"),
+                left=payload.get("left", ""),
+                right=payload.get("right", ""),
+                affinity=payload.get("affinity", "right"),
+                count=payload.get("count"),
+                target_ids=payload.get("target_ids"),
+                expect_text=payload.get("expect_text"))
+        if action == "preview":
+            return 200, svc.preview_trial(trial_id)
+        if action == "merge":
+            return 200, svc.merge_trial(
+                trial_id,
+                selected=self._require(payload, "selected"),
+                score_version=payload.get("score_version"),
+                trial_version=payload.get("trial_version"),
+                client_id=payload.get("client_id"),
+                op_id=payload.get("op_id"))
+        if action == "discard":
+            return 200, svc.discard_trial(trial_id)
+        raise NotFoundError(
+            f"unknown trial action {action!r}",
+            actions=["edit", "preview", "merge", "discard"])
 
     def _score_composition(self, method, parts, payload):
         # /scores/<score>/compositions[/<client>[/<action>]]
